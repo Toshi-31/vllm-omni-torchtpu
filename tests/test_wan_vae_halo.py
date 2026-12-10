@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU/gloo unit tests for the Wan VAE spatial-shard all-gather halo patch."""
+"""CPU/gloo unit tests for the Wan VAE runtime patches."""
 
 import datetime
 import os
@@ -25,6 +25,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tests.omni_test_utils import restore_class_attrs
 from vllm_omni_torchtpu.patches import wan_vae_multichip
 
 # Compact Wan VAE architecture that exercises all 3D causal convolutions, 2D
@@ -898,3 +899,130 @@ def test_wan_vae_replicated_encode_raises_on_upstream_drift(
     assert getattr(_FakeVae, "_encode", None) is orig_encode
     assert getattr(_FakeVae, "is_distributed_enabled", None) is orig_is_dist
     assert not hasattr(_FakeVae, "_tpu_orig_encode")
+
+
+def test_wan_upsample_native_dtype_patch():
+    from diffusers.models.autoencoders.autoencoder_kl_wan import (
+        WanResample,
+        WanUpsample,
+    )
+
+    with restore_class_attrs(WanUpsample, ("forward", "_tpu_orig_forward")):
+        orig = getattr(WanUpsample, "_tpu_orig_forward", WanUpsample.forward)
+        calls = 0
+
+        def _counting_orig(self, x):
+            nonlocal calls
+            calls += 1
+            return orig(self, x)
+
+        WanUpsample.forward = _counting_orig
+        if "_tpu_orig_forward" in WanUpsample.__dict__:
+            delattr(WanUpsample, "_tpu_orig_forward")
+
+        for mode in ("upsample2d", "upsample3d"):
+            up = WanResample(16, mode).resample[0]
+            assert isinstance(up, WanUpsample)
+            assert up.mode in wan_vae_multichip._NATIVE_UPSAMPLE_MODES
+
+        wan_vae_multichip._patch_wan_vae_native_dtype_upsample()
+        patched = WanUpsample.forward
+        assert patched is not _counting_orig
+        assert WanUpsample._tpu_orig_forward is _counting_orig
+
+        # Idempotent on repeated application.
+        wan_vae_multichip._patch_wan_vae_native_dtype_upsample()
+        assert WanUpsample.forward is patched
+        assert WanUpsample._tpu_orig_forward is _counting_orig
+
+        up = WanResample(16, "upsample2d").resample[0]
+        x = torch.randn(
+            1,
+            16,
+            8,
+            8,
+            generator=torch.Generator().manual_seed(0),
+            dtype=torch.bfloat16,
+        )
+        out = up(x)
+        assert calls == 1
+        assert out.dtype == torch.bfloat16
+        torch.testing.assert_close(out, orig(up, x), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "mode", "dtype", "expected"),
+    [
+        ("tpu", "nearest", torch.bfloat16, True),
+        ("tpu", "nearest-exact", torch.bfloat16, True),
+        ("tpu", "bilinear", torch.bfloat16, False),
+        ("tpu", "nearest-exact", torch.float32, False),
+        ("tpu", "nearest-exact", torch.float16, False),
+        ("tpu", "nearest-exact", torch.float64, False),
+        ("cpu", "nearest-exact", torch.bfloat16, False),
+        ("cpu", "bilinear", torch.bfloat16, False),
+    ],
+)
+def test_runs_native_upsample(
+    device_type: str, mode: str, dtype: torch.dtype, expected: bool
+):
+    assert wan_vae_multichip._runs_native_upsample(device_type, mode, dtype) is expected
+
+
+@pytest.mark.parametrize("mode", ["nearest", "nearest-exact"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "f32"])
+def test_wan_upsample_native_equals_fp32_round_trip(mode: str, dtype: torch.dtype):
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanUpsample
+
+    orig = getattr(WanUpsample, "_tpu_orig_forward", WanUpsample.forward)
+    gen = torch.Generator().manual_seed(0)
+    for scale_factor in ((2.0, 2.0), (1.5, 1.5)):
+        up = WanUpsample(scale_factor=scale_factor, mode=mode)
+        for shape in ((1, 4, 9, 7), (1, 2, 360, 640)):
+            x = torch.randn(shape, generator=gen, dtype=dtype)
+            native = torch.nn.Upsample.forward(up, x)
+            round_trip = orig(up, x)
+            assert native.dtype == dtype
+            torch.testing.assert_close(native, round_trip, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "case", ["inherited_forward", "not_upsample_subclass", "changed_signature"]
+)
+def test_wan_upsample_patch_raises_on_upstream_drift(monkeypatch, case: str):
+    from diffusers.models.autoencoders import autoencoder_kl_wan
+
+    if case == "inherited_forward":
+
+        class _FakeUpsample(torch.nn.Upsample):
+            pass
+
+    elif case == "not_upsample_subclass":
+
+        class _FakeUpsample:
+            def forward(self, x):
+                return x
+
+    else:
+
+        class _FakeUpsample(torch.nn.Upsample):
+            def forward(self, x, extra=None):
+                return x
+
+    orig_forward = _FakeUpsample.forward
+    had_own_forward = "forward" in vars(_FakeUpsample)
+    monkeypatch.setattr(autoencoder_kl_wan, "WanUpsample", _FakeUpsample)
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"diffusers WanUpsample\.forward drifted from the release "
+            r"vLLM-Omni 0\.34\.0 pins; update vllm_omni_torchtpu\.patches\."
+            r"wan_vae_multichip\._patch_wan_vae_native_dtype_upsample\."
+        ),
+    ):
+        wan_vae_multichip._patch_wan_vae_native_dtype_upsample()
+
+    assert _FakeUpsample.forward is orig_forward
+    assert ("forward" in vars(_FakeUpsample)) is had_own_forward
+    assert not hasattr(_FakeUpsample, "_tpu_orig_forward")

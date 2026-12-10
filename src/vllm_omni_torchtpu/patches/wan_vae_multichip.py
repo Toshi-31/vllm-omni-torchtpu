@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU runtime patches for multi-chip Wan VAE decode and encode."""
+"""TPU runtime patches for Wan VAE decode and encode."""
 
 import inspect
 from typing import Any
@@ -24,10 +24,11 @@ logger = init_logger(__name__)
 
 
 def apply_wan_vae_multichip_patches() -> None:
-    """Apply multi-chip Wan VAE runtime patches."""
+    """Apply Wan VAE multi-chip and native-dtype upsample patches."""
     _patch_wan_vae_halo_allgather()
     _patch_distributed_vae_host_metadata_collectives()
     _patch_wan_vae_replicated_encode()
+    _patch_wan_vae_native_dtype_upsample()
 
 
 # Keyword-only parameters of vLLM-Omni wan_spatial_shard._halo_exchange_p2p.
@@ -339,3 +340,65 @@ def _patch_wan_vae_replicated_encode() -> None:
     DistributedAutoencoderKLWan._tpu_orig_encode = orig_encode
     DistributedAutoencoderKLWan._encode = _encode
     logger.info("Applied TPU patch: replicated untiled Wan VAE encode.")
+
+
+_WAN_VAE_NATIVE_UPSAMPLE_PATCHED = "_tpu_wan_vae_native_upsample_patched"
+_NATIVE_UPSAMPLE_MODES = frozenset({"nearest", "nearest-exact"})
+_WAN_UPSAMPLE_FORWARD_PARAMS = ("self", "x")
+
+
+def _runs_native_upsample(device_type: str, mode: str, dtype: torch.dtype) -> bool:
+    return (
+        device_type == "tpu"
+        and dtype == torch.bfloat16
+        and mode in _NATIVE_UPSAMPLE_MODES
+    )
+
+
+def _patch_wan_vae_native_dtype_upsample() -> None:
+    # Wan VAE: run nearest-mode WanUpsample in bfloat16 on TPU.
+    #
+    # Problem: diffusers' WanUpsample.forward casts its input to float32 before
+    #   torch.nn.Upsample.forward and casts back, adding a float32 round trip
+    #   around a pure copy.
+    # Fix: for bfloat16 TPU tensors in nearest or nearest-exact mode, call
+    #   torch.nn.Upsample.forward directly on the input tensor.
+    # Exactness: nearest and nearest-exact only select existing elements, and
+    #   bfloat16 -> float32 -> bfloat16 is lossless, so skipping the round trip
+    #   leaves the result unchanged.
+    # Scope: bfloat16 TPU tensors in nearest or nearest-exact mode (Wan VAE
+    #   upsamplers use nearest-exact); other dtypes, modes, and devices keep
+    #   the original forward.
+    # TODO: remove once diffusers' WanUpsample upsamples nearest modes in the
+    # input dtype.
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanUpsample
+
+    orig_forward = getattr(WanUpsample, "forward", None)
+    if getattr(orig_forward, _WAN_VAE_NATIVE_UPSAMPLE_PATCHED, False):
+        return
+
+    if (
+        not isinstance(WanUpsample, type)
+        or not issubclass(WanUpsample, torch.nn.Upsample)
+        or "forward" not in vars(WanUpsample)
+        or not callable(orig_forward)
+        or tuple(inspect.signature(orig_forward).parameters)
+        != _WAN_UPSAMPLE_FORWARD_PARAMS
+    ):
+        raise RuntimeError(
+            "diffusers WanUpsample.forward drifted from the release vLLM-Omni "
+            "0.34.0 pins; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "_patch_wan_vae_native_dtype_upsample."
+        )
+
+    def _native_dtype_upsample_forward(
+        self: WanUpsample, x: torch.Tensor
+    ) -> torch.Tensor:
+        if _runs_native_upsample(x.device.type, self.mode, x.dtype):
+            return torch.nn.Upsample.forward(self, x)
+        return orig_forward(self, x)
+
+    setattr(_native_dtype_upsample_forward, _WAN_VAE_NATIVE_UPSAMPLE_PATCHED, True)
+    WanUpsample._tpu_orig_forward = orig_forward
+    WanUpsample.forward = _native_dtype_upsample_forward  # type: ignore[method-assign]
+    logger.info("Applied TPU patch: native-dtype nearest-neighbor WanUpsample.")

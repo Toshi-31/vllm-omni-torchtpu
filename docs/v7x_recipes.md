@@ -299,6 +299,12 @@ curl -s http://localhost:8000/v1/videos/sync \
 > (Text-Image-to-Video, 5B) and the Wan2.1 T2V, I2V, and VACE checkpoints are
 > covered by the [`tests/models/wan/`](../tests/models/wan) tests on a single
 > device.
+>
+> **Width-sharded VAE decode**: pass upstream's
+> `--vae-parallel-mode spatial_shard_width --vae-patch-parallel-size 8`
+> on 8-device `CFG=2, Ulysses=4` runs to shard VAE decode across the 8
+> devices (verified on `Wan-AI/Wan2.2-T2V-A14B-Diffusers` at `720×1280`,
+> 81 frames, 2 steps, matching default decode at `57.92 dB` PSNR).
 
 ## `Lightricks/LTX-2` (`CFG=2, Ulysses=4`)
 

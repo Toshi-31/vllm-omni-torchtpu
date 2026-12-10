@@ -41,7 +41,11 @@ import torch
 
 pytest.importorskip("vllm_omni", reason="vllm_omni is required for Wan tests")
 
-from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
+from diffusers.models.autoencoders.autoencoder_kl_wan import (
+    AutoencoderKLWan,
+    WanResample,
+    WanUpsample,
+)
 from diffusers.models.transformers.transformer_wan import (
     WanRotaryPosEmbed as RefWanRotaryPosEmbed,
 )
@@ -481,6 +485,90 @@ def test_wan_tiny_vae_parity(variant, omni_ctx):
             max_rel_l2=bf16_max_rel_l2,
             max_abs=bf16_max_abs,
         )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("resample", ["upsample2d", "upsample3d", "nearest"])
+@pytest.mark.parametrize(
+    "shape",
+    [(2, 8, 9, 7), (1, 8, 360, 640)],
+    ids=["small", "720p"],
+)
+@torch.no_grad()
+def test_wan_upsample_native_dtype_bit_exact_on_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+    resample: str,
+    shape: tuple[int, int, int, int],
+) -> None:
+    """Patched native-dtype WanUpsample matches diffusers' fp32 round trip on TPU."""
+    apply_omni_model_specific_patches()
+
+    if resample == "nearest":
+        up = WanUpsample(scale_factor=(2.0, 2.0), mode="nearest")
+    else:
+        up = WanResample(16, resample).resample[0]
+    assert isinstance(up, WanUpsample)
+
+    seen_dtypes: list[torch.dtype] = []
+    real_upsample_forward = torch.nn.Upsample.forward
+
+    def _spy_upsample_forward(
+        self: torch.nn.Upsample, inp: torch.Tensor
+    ) -> torch.Tensor:
+        seen_dtypes.append(inp.dtype)
+        return real_upsample_forward(self, inp)
+
+    monkeypatch.setattr(torch.nn.Upsample, "forward", _spy_upsample_forward)
+
+    # 360x640 -> 720x1280 exceeds 256, above which consecutive integers are no
+    # longer exact in bfloat16, catching any lowering that computes source
+    # indices in the input dtype.
+    x = torch.randn(
+        shape, generator=torch.Generator().manual_seed(0), dtype=torch.bfloat16
+    ).to("tpu")
+
+    out = up(x)
+    assert seen_dtypes == [torch.bfloat16]
+
+    seen_dtypes.clear()
+    ref = WanUpsample._tpu_orig_forward(up, x)
+    assert seen_dtypes == [torch.float32]
+
+    assert out.device.type == "tpu"
+    assert out.dtype == torch.bfloat16
+    torch.testing.assert_close(out.cpu(), ref.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.tpu_test
+@torch.no_grad()
+def test_wan_upsample_bilinear_keeps_fp32_round_trip_on_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-nearest WanUpsample modes keep diffusers' float32 round trip on TPU."""
+    apply_omni_model_specific_patches()
+
+    seen_dtypes: list[torch.dtype] = []
+    real_upsample_forward = torch.nn.Upsample.forward
+
+    def _spy_upsample_forward(
+        self: torch.nn.Upsample, inp: torch.Tensor
+    ) -> torch.Tensor:
+        seen_dtypes.append(inp.dtype)
+        return real_upsample_forward(self, inp)
+
+    monkeypatch.setattr(torch.nn.Upsample, "forward", _spy_upsample_forward)
+
+    up = WanUpsample(scale_factor=(2.0, 2.0), mode="bilinear")
+    x = torch.randn(
+        (2, 8, 9, 7),
+        generator=torch.Generator().manual_seed(0),
+        dtype=torch.bfloat16,
+    ).to("tpu")
+
+    out = up(x)
+    assert seen_dtypes == [torch.float32]
+    assert out.device.type == "tpu"
+    assert out.dtype == torch.bfloat16
 
 
 # --------------------------------------------------------------------------- #

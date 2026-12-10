@@ -1922,6 +1922,7 @@ def test_wan_vae_halo_allgather_patch(monkeypatch):
 
 
 def test_wan_vae_multichip_patches_applied(monkeypatch):
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanUpsample
     from vllm_omni.diffusion.distributed.autoencoders import (
         autoencoder_kl_wan,
         distributed_vae_executor,
@@ -1958,6 +1959,7 @@ def test_wan_vae_multichip_patches_applied(monkeypatch):
     )
     orig_encode = getattr(vae_cls, "_tpu_orig_encode", vae_cls._encode)
     orig_tiled_encode = vae_cls.tiled_encode
+    orig_upsample = getattr(WanUpsample, "_tpu_orig_forward", WanUpsample.forward)
 
     def _clear_attr(target, name):
         monkeypatch.setattr(target, name, None, raising=False)
@@ -1978,6 +1980,9 @@ def test_wan_vae_multichip_patches_applied(monkeypatch):
     monkeypatch.setattr(vae_cls, "_encode", orig_encode)
     _clear_attr(vae_cls, "_tpu_orig_encode")
 
+    monkeypatch.setattr(WanUpsample, "forward", orig_upsample)
+    _clear_attr(WanUpsample, "_tpu_orig_forward")
+
     apply_wan_vae_multichip_patches()
 
     assert wan_spatial_shard._halo_exchange_p2p is not orig_halo
@@ -1995,6 +2000,9 @@ def test_wan_vae_multichip_patches_applied(monkeypatch):
     assert vae_cls._encode is not orig_encode
     assert vae_cls._tpu_orig_encode is orig_encode
     assert vae_cls.tiled_encode is orig_tiled_encode
+
+    assert WanUpsample.forward is not orig_upsample
+    assert WanUpsample._tpu_orig_forward is orig_upsample
 
 
 def _non_ring_reference_bshd(q, k, v, scale):
