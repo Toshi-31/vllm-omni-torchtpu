@@ -58,6 +58,8 @@ def test_normalized_kernel_declares_hsd_output_and_vmem_scratch(pallas_calls):
     grid_spec = call["grid_spec"]
     bq = grid_spec.out_specs[0].block_shape[1]
     assert [s.block_shape for s in grid_spec.out_specs] == [(None, bq, 128)]
+    # >= 2 query blocks, so scratch must be re-initialised per query block.
+    assert grid_spec.grid[1] >= 2
     assert list(grid_spec.scratch_shapes) == [
         pltpu.VMEM((8, bq), jnp.float32),
         pltpu.VMEM((8, bq), jnp.float32),
@@ -111,6 +113,8 @@ def test_residual_kernel_keeps_hds_outputs(pallas_calls):
         (None, 8, bq),
         (None, 8, bq),
     ]
+    # >= 2 query blocks, so scratch must be re-initialised per query block.
+    assert grid_spec.grid[1] >= 2
     assert list(grid_spec.scratch_shapes) == [
         pltpu.VMEM((8, bq), jnp.float32),
         pltpu.VMEM((8, bq), jnp.float32),

@@ -500,6 +500,8 @@ def _splash_attention_forward(
     else:
         # Store (num_q_heads, actual_q_seq_len, head_dim_v) directly so the
         # caller only swaps (H, S) instead of a (H, D, S)->(S, H, D) transpose.
+        # For head_dim_v < 128 (e.g. 64), the (bq, head_dim_v) store uses
+        # masked lanes rather than a lane-dense (head_dim_v, bq) block.
         out_shapes = [
             jax.ShapeDtypeStruct((num_q_heads, actual_q_seq_len, head_dim_v), q.dtype)
         ]
