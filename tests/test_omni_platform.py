@@ -1611,9 +1611,12 @@ def test_wan_self_attention_fused_prescales_q_for_tpu_flash(monkeypatch):
         "non_flash_impl",
         "flash_subclass",
         "float32_input",
+        "prescale_disabled",
     ],
 )
 def test_wan_self_attention_fused_does_not_prescale(monkeypatch, reason):
+    if reason == "prescale_disabled":
+        monkeypatch.setattr(omni_rope, "_Q_PRESCALE_ENABLED", False)
     torch.manual_seed(0)
     dtype = torch.float32 if reason == "float32_input" else torch.bfloat16
     attn = _make_wan_self_attention(dtype=dtype)
@@ -1733,30 +1736,38 @@ def test_wan_self_attention_fused_clears_flag_when_attention_raises(monkeypatch)
     "missing",
     ["_schedule_configured", "is_paged_kv_active", "MIXFUSION_PLAN_KEY"],
 )
-def test_wan_fused_patch_raises_on_attention_drift(monkeypatch, missing):
+def test_wan_fused_patch_disables_prescale_on_attention_drift(monkeypatch, missing):
+    monkeypatch.setattr(omni_rope, "_Q_PRESCALE_ENABLED", True)
+    mock_warn = MagicMock()
+    monkeypatch.setattr("vllm_omni_torchtpu.patches.logger.warning", mock_warn)
+    orig_mixfusion_key = attn_layer.MIXFUSION_PLAN_KEY
     with (
         restore_class_attrs(WanSelfAttention, ("forward", "_tpu_orig_forward")),
         restore_class_attrs(Attention, ("_schedule_configured", "is_paged_kv_active")),
+        patch.object(
+            attn_layer,
+            "MIXFUSION_PLAN_KEY",
+            "changed_key" if missing == "MIXFUSION_PLAN_KEY" else orig_mixfusion_key,
+        ),
     ):
         WanSelfAttention.forward = _UPSTREAM_WAN_SELF_ATTN_FORWARD
         if hasattr(WanSelfAttention, "_tpu_orig_forward"):
             delattr(WanSelfAttention, "_tpu_orig_forward")
-        if missing == "MIXFUSION_PLAN_KEY":
-            monkeypatch.setattr(attn_layer, "MIXFUSION_PLAN_KEY", "changed_key")
-        else:
+        if missing != "MIXFUSION_PLAN_KEY":
             delattr(Attention, missing)
 
-        with pytest.raises(
-            RuntimeError,
-            match=(
-                r"vLLM-Omni Attention pre-scale contract drifted from 0\.34\.0.*"
-                r"update vllm_omni_torchtpu\.rope\._q_prescale_factor\."
-            ),
-        ):
-            _patch_wan_fused_qk_norm_rope()
+        _patch_wan_fused_qk_norm_rope()
 
-        assert WanSelfAttention.forward is _UPSTREAM_WAN_SELF_ATTN_FORWARD
-        assert not hasattr(WanSelfAttention, "_tpu_orig_forward")
+        assert omni_rope._Q_PRESCALE_ENABLED is False
+        mock_warn.assert_called_once()
+        assert "Disabling Wan q pre-scale" in mock_warn.call_args.args[0]
+        assert WanSelfAttention.forward is not _UPSTREAM_WAN_SELF_ATTN_FORWARD
+        assert WanSelfAttention._tpu_orig_forward is _UPSTREAM_WAN_SELF_ATTN_FORWARD
+
+    # Restoring upstream attributes re-enables q pre-scale on a fresh patch call.
+    with restore_class_attrs(WanSelfAttention, ("forward", "_tpu_orig_forward")):
+        _patch_wan_fused_qk_norm_rope()
+        assert omni_rope._Q_PRESCALE_ENABLED is True
 
 
 def test_can_fuse_qk_norm_rope():

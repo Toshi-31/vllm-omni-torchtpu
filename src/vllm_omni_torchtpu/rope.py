@@ -50,6 +50,9 @@ _PAIR_SWAP_MATRICES: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] =
 # Verified against vllm_omni.diffusion.attention.layer.MIXFUSION_PLAN_KEY in
 # _patch_wan_fused_qk_norm_rope so Dynamo traces no import inside the forward.
 _MIXFUSION_PLAN_KEY = "mixfusion_plan"
+# Cleared by _patch_wan_fused_qk_norm_rope if vLLM-Omni's Attention dispatch
+# contract drifts, so other models and the fused qk_norm_rope path keep running.
+_Q_PRESCALE_ENABLED = True
 
 
 def _pair_swap_matrix(
@@ -234,7 +237,7 @@ def _q_prescale_factor(
     ``TpuFlashAttentionImpl._sdpa_fallback_reason`` so the two stay in sync;
     ``softmax_scale is not None`` guards the multiplication.
     """
-    if attn_metadata is None:
+    if not _Q_PRESCALE_ENABLED or attn_metadata is None:
         return None
     extra = getattr(attn_metadata, "extra", None)
     if not isinstance(extra, dict) or _MIXFUSION_PLAN_KEY in extra:

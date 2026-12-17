@@ -924,13 +924,15 @@ def _patch_wan_fused_qk_norm_rope() -> None:
     #   (query.is_cuda), and SDPA fallbacks (mask, causal, non-bf16 via
     #   _sdpa_fallback_reason). Drift checks below verify
     #   Attention._schedule_configured, Attention.is_paged_kv_active, and
-    #   MIXFUSION_PLAN_KEY before patching.
+    #   MIXFUSION_PLAN_KEY, logging a warning and disabling only q pre-scaling
+    #   on mismatch so startup for other models is unaffected.
     # -------------------------------------------------------------------------
     from vllm_omni.diffusion.attention import layer as attn_layer
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanSelfAttention,
     )
 
+    from vllm_omni_torchtpu import rope as omni_rope
     from vllm_omni_torchtpu.rope import (
         _MIXFUSION_PLAN_KEY,
         can_fuse_qk_norm_rope,
@@ -943,11 +945,15 @@ def _patch_wan_fused_qk_norm_rope() -> None:
         or not hasattr(attention_cls, "is_paged_kv_active")
         or getattr(attn_layer, "MIXFUSION_PLAN_KEY", None) != _MIXFUSION_PLAN_KEY
     ):
-        raise RuntimeError(
-            "vLLM-Omni Attention pre-scale contract drifted from 0.34.0 "
-            "(_schedule_configured, is_paged_kv_active, MIXFUSION_PLAN_KEY); "
-            "update vllm_omni_torchtpu.rope._q_prescale_factor."
+        omni_rope._Q_PRESCALE_ENABLED = False
+        logger.warning(
+            "Disabling Wan q pre-scale: vLLM-Omni Attention contract drifted "
+            "from 0.34.0 (_schedule_configured, is_paged_kv_active, "
+            "MIXFUSION_PLAN_KEY); update "
+            "vllm_omni_torchtpu.rope._q_prescale_factor."
         )
+    else:
+        omni_rope._Q_PRESCALE_ENABLED = True
     if hasattr(WanSelfAttention, "_tpu_orig_forward"):
         return
     WanSelfAttention._tpu_orig_forward = WanSelfAttention.forward
